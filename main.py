@@ -29,21 +29,25 @@ sys.setrecursionlimit(10000)
 # Maximum clique (bitmask branch and bound with greedy colouring bound)
 # --------------------------------------------------------------------------
 
-def max_clique(adj, n):
+def max_clique(adj, verts, full):
     """Size of a maximum clique. adj[v] is a bitmask of v's neighbours
-    (not including v itself)."""
+    (original vertex labels, not including v); verts lists the component's
+    vertices and full is their combined bitmask."""
+    n = len(verts)
     if n == 0:
         return 0
 
-    # Greedy lower bound: grow a maximal clique from every start vertex,
-    # always extending with the highest-degree candidate available.
+    # Greedy lower bound: grow a maximal clique from each of the
+    # highest-degree start vertices, always extending with the candidate
+    # that has the most neighbours inside the candidate set.  Profiling
+    # showed starting from every vertex cost more than the extra search
+    # it saved; the top few starts keep almost all of the bound quality.
+    order = sorted(verts, key=lambda v: adj[v].bit_count(), reverse=True)
     best = 1
-    full = (1 << n) - 1
-    for start in range(n):
+    for start in order[:8]:
         cand = adj[start]
         size = 1
         while cand:
-            # pick candidate with most neighbours inside cand
             pick = -1
             pick_deg = -1
             c = cand
@@ -62,11 +66,13 @@ def max_clique(adj, n):
             if best == n:
                 return n
 
-    # Colour-sort: returns (vertices, colours) with colours non-decreasing.
-    # Vertices sharing a colour form an independent set, so a clique inside
-    # the first i vertices has size at most colours[i].
-    def colour_sort(p):
-        verts = []
+    # Branch and bound.  Each node greedy-colours its candidate set
+    # (vertices sharing a colour form an independent set, so a clique
+    # within the first i coloured vertices has size at most colours[i])
+    # and branches on the vertices in reverse colour order.
+    def expand(depth, p):
+        nonlocal best
+        verts_c = []
         colours = []
         colour = 0
         rest = p
@@ -76,20 +82,14 @@ def max_clique(adj, n):
             while avail:
                 lsb = avail & -avail
                 v = lsb.bit_length() - 1
-                verts.append(v)
+                verts_c.append(v)
                 colours.append(colour)
                 rest ^= lsb
-                avail &= ~lsb
-                avail &= ~adj[v]
-        return verts, colours
-
-    def expand(depth, p):
-        nonlocal best
-        verts, colours = colour_sort(p)
-        for i in range(len(verts) - 1, -1, -1):
+                avail &= ~(adj[v] | lsb)
+        for i in range(len(verts_c) - 1, -1, -1):
             if depth + colours[i] <= best:
                 return
-            v = verts[i]
+            v = verts_c[i]
             new_p = p & adj[v]
             if new_p:
                 expand(depth + 1, new_p)
@@ -105,25 +105,33 @@ def max_clique(adj, n):
 # Bipartite components: Koenig's theorem via augmenting-path matching
 # --------------------------------------------------------------------------
 
-def bipartite_min_cover(adj_list, comp, colour):
+def bipartite_min_cover(adj_mask, left_mask, right_mask):
     """Minimum vertex cover size (= maximum matching size) of a bipartite
-    component. colour maps vertex -> 0/1."""
+    component given as left/right vertex bitmasks."""
     match_to = {}  # right vertex -> left vertex
+    seen = 0       # right vertices visited by the current augment search
 
-    def try_augment(u, seen):
-        for w in adj_list[u]:
-            if colour[w] != 1 or w in seen:
-                continue
-            seen.add(w)
-            if w not in match_to or try_augment(match_to[w], seen):
+    def try_augment(u):
+        nonlocal seen
+        nbrs = adj_mask[u] & right_mask & ~seen
+        while nbrs:
+            lsb = nbrs & -nbrs
+            w = lsb.bit_length() - 1
+            seen |= lsb
+            if w not in match_to or try_augment(match_to[w]):
                 match_to[w] = u
                 return True
+            nbrs ^= lsb
         return False
 
     matching = 0
-    for u in comp:
-        if colour[u] == 0 and try_augment(u, set()):
+    left = left_mask
+    while left:
+        lsb = left & -left
+        seen = 0
+        if try_augment(lsb.bit_length() - 1):
             matching += 1
+        left ^= lsb
     return matching
 
 
@@ -135,7 +143,6 @@ def min_vertex_cover(n, edges):
     if n == 0:
         return 0
     adj_mask = [0] * n
-    adj_list = [[] for _ in range(n)]
     for u, v in edges:
         if u == v:
             continue
@@ -144,15 +151,12 @@ def min_vertex_cover(n, edges):
         if not adj_mask[u] & bit_v:
             adj_mask[u] |= bit_v
             adj_mask[v] |= bit_u
-            adj_list[u].append(v)
-            adj_list[v].append(u)
 
     total = 0
     unseen = (1 << n) - 1
     while unseen:
         # Extract one connected component (BFS over bitmasks).
         lsb = unseen & -unseen
-        seed = lsb.bit_length() - 1
         comp_mask = lsb
         frontier = lsb
         while frontier:
@@ -166,46 +170,50 @@ def min_vertex_cover(n, edges):
             comp_mask |= frontier
         unseen &= ~comp_mask
 
-        comp = []
-        m = comp_mask
-        while m:
-            b = m & -m
-            comp.append(b.bit_length() - 1)
-            m ^= b
-        k = len(comp)
+        k = comp_mask.bit_count()
         if k == 1:
             continue  # isolated vertex: cover contribution 0
 
-        # Bipartite? 2-colour the component.
-        colour = {comp[0]: 0}
-        stack = [comp[0]]
+        # Bipartite? 2-colour by BFS levels over bitmasks: a component is
+        # non-bipartite iff some vertex has a neighbour of its own colour.
+        colour_masks = [lsb, 0]
+        frontier = lsb
+        seen_mask = lsb
+        side = 0
         bipartite = True
-        while stack and bipartite:
-            u = stack.pop()
-            for w in adj_list[u]:
-                cw = colour.get(w)
-                if cw is None:
-                    colour[w] = colour[u] ^ 1
-                    stack.append(w)
-                elif cw == colour[u]:
+        while frontier and bipartite:
+            nxt = 0
+            f = frontier
+            while f:
+                b = f & -f
+                v = b.bit_length() - 1
+                if adj_mask[v] & colour_masks[side]:
                     bipartite = False
                     break
+                nxt |= adj_mask[v]
+                f ^= b
+            nxt &= ~seen_mask
+            side ^= 1
+            colour_masks[side] |= nxt
+            seen_mask |= nxt
+            frontier = nxt
         if bipartite:
-            total += bipartite_min_cover(adj_list, comp, colour)
+            total += bipartite_min_cover(adj_mask, colour_masks[0],
+                                          colour_masks[1])
             continue
 
-        # Complement graph on the component, relabelled 0..k-1, then
+        # Complement graph on the component, keeping original labels:
         # min cover = k - max independent set = k - max clique(complement).
-        index = {v: i for i, v in enumerate(comp)}
-        comp_adj = [0] * k
-        for i, v in enumerate(comp):
-            mask = 0
-            nbrs = adj_mask[v]
-            for j, w in enumerate(comp):
-                if j != i and not (nbrs >> w) & 1:
-                    mask |= 1 << j
-            comp_adj[i] = mask
-        total += k - max_clique(comp_adj, k)
+        comp = []
+        comp_adj = [0] * n
+        m = comp_mask
+        while m:
+            b = m & -m
+            v = b.bit_length() - 1
+            comp.append(v)
+            comp_adj[v] = comp_mask & ~adj_mask[v] & ~b
+            m ^= b
+        total += k - max_clique(comp_adj, comp, comp_mask)
     return total
 
 
